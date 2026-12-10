@@ -1,6 +1,9 @@
+
 # Cadence — Plan & Progress
 
-**Last updated: 2026-08-22 (step 24 — cadence-web: layout fixes — mini calendar mobile centering, shell-level desktop page margins)**
+**Last updated: 2026-12-10 (step 41 — `pnpm dev` / `node dist/main` crash on the missing generated Prisma client fixed with a Nest CLI asset rule; step 40 — reconstructed steps 32–38 verified against the repository, then typecheck/lint/build and the 15 offline test files run once the toolchain was installed; step 39 — tracker reconstruction: [api] steps 32–38 restored from the 2026-11-26 handoff and the `cadence-api` git history)**
+
+> ⚠️ **Reconstructed file.** The live copy updated through Session 4A was lost. Steps 1–31 below are the verbatim step-31 copy (2026-09-10). Steps 32–38 were rebuilt in step 39 from the 2026-11-26 handoff and `git log`; they are faithful summaries, not the original entries. See step 39 for what is certain and what is not; step 40 (2026-12-09) verified steps 32–38 against the repository and corrected what the code contradicted.
 
 This file is the single plan-and-progress tracker for the project. It is read at the start of every session and updated at the end. See the standing instruction at the bottom.
 
@@ -256,16 +259,170 @@ The rule was already declared in step 3's `eslint.config.mjs`; this confirms it 
 **Fix (margins):** `app-shell.tsx` — `<main>`'s children wrapped in one `mx-auto max-w-7xl px-4 sm:px-6 lg:px-8` container. **Max-width chosen: `max-w-7xl` (1280px)**, per the brief's own suggestion for a data-dense app. TopNav needed no change (already a sibling outside `<main>`). `trip-hero.tsx`'s root `w-full` → `left-1/2 w-screen -translate-x-1/2` (and its loading-skeleton stand-in, same classes) to break back out of the new container; AppShell's root div `+overflow-x-hidden` absorbs the sub-pixel bleed `100vw` can cause on a desktop with a reserved-width (non-overlay) scrollbar, so it can never become a page-level horizontal scrollbar. Every `app/**/page.tsx`'s outer `p-6` → `py-6` — horizontal padding now comes from the shell alone, not stacked with a second per-page source.
 **Result:** `pnpm typecheck`/`lint`/`build` all green, zero warnings. Browser-verified via Playwright (scratchpad install) at 390/768/1440/2560px across all 8 screens: zero horizontal overflow anywhere (`scrollWidth` vs `clientWidth`, measured, not assumed); nav bar and hero measured full viewport width at every size; mini calendar cells measured exactly square with ≥44px sides at every size — filling to 358px at 390px (16px shell margin each side), centered at 384px from 768px up; page content measured correctly inset by the max-w-7xl+padding math (e.g. 640px margin at 2560px). Trip map, calendar month grid, and expense tables all re-checked at every size, no regressions.
 
+### [api] Step 25 — Initial PostgreSQL schema, forced RLS, and hostile seed
+**Prompt:** Implement `docs/SCHEMA.md` exactly in `cadence-api`: 18 Prisma models, every enum/relation/index/constraint, initial migration, forced RLS, and the Tokyo hostile seed; no routes/auth/policies/web changes.
+**Schema:** `prisma/schema.prisma` now maps all 18 PascalCase models and 17 enums to the specified PostgreSQL tables/columns, with `DATABASE_URL` plus `DIRECT_URL`.
+**Migration:** `initial_schema` applied through the 5432 session pooler; hand SQL adds the booking partial unique index, three CHECKs, and ENABLE+FORCE RLS on all 18 application tables.
+**Prisma infrastructure:** `_prisma_migrations` keeps RLS off so migrations work; `anon`/`authenticated` privileges are revoked conditionally because the table is absent in Prisma's shadow database.
+**Seed:** `prisma/seed.ts` reproduces Tokyo's 35-minute connection, accommodation gap, 17 km walking day, 2027-03-15 passport, and unpriced dinner across 12 bookings and 2 travelers.
+**Verification:** `migrate dev` is in sync, generate and seed pass, the corrected catalog query returns exactly 18 application tables with `relrowsecurity=true` and `relforcerowsecurity=true`, and all hostile-fixture assertions pass.
+**Files:** `cadence-api/{prisma/**,.env.example,.gitignore,package.json,eslint.config.mjs}` and `CADENCE.md`; no `cadence-web` modification, no commit.
+
+### [api] Step 26 — Verified JWT identity and `rls_client` database sessions
+**Prompt:** Carry a verified Supabase identity from each protected Fastify request into a non-privileged, transaction-local PostgreSQL RLS session; no policies, CRUD routes, DTOs, or web changes.
+**JWT:** `jose` verifies the project's cached ES256 JWKS with required issuer, `authenticated` audience, expiry, UUID subject, and role; only `GET /health` is public and every other request rejects missing/invalid bearer tokens.
+**Identity:** `request.auth` keeps the login account (`userId`/`accountId` = `profiles.id`) separate from nullable `travelerProfileId`; a locked-down `private.current_traveler_profile_id()` resolves only the verified session subject.
+**Database:** Runtime derives an `rls_client.<project-ref>` 6543 pooler URL from `DATABASE_URL` plus `RLS_CLIENT_PASSWORD`; startup fails unless `current_user=rls_client`, `rolsuper=false`, and `rolbypassrls=false`.
+**RLS session:** Each request operation uses an interactive transaction and `set_config('request.jwt.claims', VERIFIED_CLAIMS, true)`; the privileged Prisma client exists only in migration/seed infrastructure.
+**Privileges/migrations:** `rls_client` inherits `authenticated`, not `anon`, and receives SELECT-only access to the 18 application tables so forced RLS can evaluate; `_prisma_migrations` and all writes remain unavailable.
+**Proof:** Hosted integration: `current_user=rls_client`, verified account claim present, linked traveler UUID distinct, and a plain trips SELECT returns 0 rows with no policies; 17/17 tests pass.
+**Checks/files:** typecheck, lint, test, build, migrate and generate green; `src/{auth,config,plugins,repositories}/**`, two Prisma migrations, role SQL, dependencies, seed naming, and `CADENCE.md`; no `cadence-web` change, no commit.
+
+### [api] Step 27 — All-table RLS policies and two-user isolation proof
+**Prompt:** Add SQL-only RLS policies for all 18 application tables on top of step 26's verified claims; keep trip, document, and GDPR-sensitive access distinct; no CRUD routes, DTOs, or web changes.
+**Policies:** 58 explicit policies cover all tables: accepted participants read trip data; OWNER/EDITOR write plan data; document reads additionally require `can_view_documents`; health/dietary/medication stay owner/account-only.
+**Recursion:** locked `private` SECURITY DEFINER helpers return only booleans/foreign keys, use an empty search path, and keep `trips` ↔ `trip_participants` membership checks out of recursive RLS evaluation.
+**Writes:** every INSERT/UPDATE has `WITH CHECK`; immutable ownership/FK columns have no UPDATE grant, participant administration and trip deletion stay owner-only, raw ingestions cannot be deleted, and out-of-scope writes raise PostgreSQL 42501.
+**References:** `places`, `route_legs`, `country_rules`, and `public_holidays` are authenticated-read-only; `rls_client` receives no write privilege on them.
+**Migrations:** `supabase/migrations/{20260825170000_rls_policies,20260825173000_fix_insert_returning_visibility}.sql` applied atomically through the session-mode privileged connection; Prisma schema/migrations unchanged.
+**Proof:** two distinct `rls_client` claim sessions prove A sees A's trip, B cannot, accepted VIEWER B then sees the trip but not A's passport, and neither account sees the other's health/dietary/medication rows; B's booking INSERT is rejected.
+**Result:** all-table catalog/reference checks pass; 7 test files/23 tests, typecheck, lint, and build green; `rls.policies.integration.test.ts` added, prior role test updated for policy visibility; no `cadence-web` change, no commit.
+
+### [api] Step 28 — RLS-backed manual CRUD and OpenAPI
+**Prompt:** Build the first real API slice, manually layered routes → controllers → services → repositories, for profiles/travelers, trips/participants, and bookings/booking travelers; documents/expenses and generated web client remain later work.
+**Contracts:** operation-specific strict Zod request/response DTOs drive `fastify-type-provider-zod` and authenticated `GET /openapi.json`; Prisma rows are always mapped, never returned directly.
+**Data path:** repositories are the only Prisma consumers and every call receives `request.withRLS`; services own validation, time/location resolution, schedule rules, and JSONB preparation; `src/domain` remains pure.
+**Time:** destinations resolve by supported IATA code or an existing coordinates-backed `places` row; every booking local time becomes UTC plus its resolved endpoint IANA zone, and unresolved writes return 422 rather than defaulting to UTC.
+**Bookings:** the six-member web `BookingDetails` union is validated server-side; flight legs resolve independently, must be ordered/non-overlapping, and sync UUID-only segment travelers into normalized `booking_travelers`.
+**Profile limit:** profile create/read/update is live; profile deletion deliberately stays in the future Supabase Auth account-deletion lifecycle because `rls_client` cannot delete login accounts or safely leave `auth.users` orphaned.
+**Proof:** authenticated hosted HTTP integration creates profile → linked traveler → Tokyo trip → accepted participant → one CDG–HEL–NRT two-leg booking, then reads trip/booking/assignment back through RLS.
+**OpenAPI/checks:** bearer scheme + 13 path templates return 200; 8 files/24 tests, typecheck, lint, and build pass; a stdin boundary probe still rejects a domain→repository import.
+**Files:** `cadence-api/src/{schemas,repositories,services,controllers,routes}/**`, `app.ts`, domain time storage helpers, integration test, and `CADENCE.md`; no `cadence-web` modification, no commit.
+
+### [api] Step 29 — NestJS + Express framework migration
+**Prompt:** Replace Fastify completely with NestJS on its default Express adapter while preserving the Phase 1 HTTP contract, Zod DTOs, Prisma/RLS model, Supabase Auth, and business behavior; no product expansion or web change.
+**Framework:** `main.ts`/`AppModule` now compose Nest modules, thin controllers, providers, global Zod pipe/serializer, exception filter, CORS, shutdown hooks, and protected Swagger-generated `GET /openapi.json`; all Fastify source/dependencies were removed.
+**Auth:** the former Fastify plugin is a global `SupabaseAuthGuard` plus `@Public()`/`@CurrentAuth()` decorators; cached verified JWKS claims and the account-vs-traveler identity split are unchanged, and only `GET /health` is public.
+**RLS:** `request.withRLS` became injectable `RlsUnitOfWork.execute(auth, operation)`; every use case keeps one interactive `rls_client` transaction with verified claims set by transaction-local `set_config(..., true)`, including atomic booking/traveler sync.
+**Architecture:** controllers → injectable services → token-injected repository interfaces → Prisma implementations; operation Zod schemas now live as Nest DTOs, explicit mappers prevent Prisma-row leakage, and `src/domain` rejects Nest/Express/Prisma/repository imports.
+**Constants:** the sole service-level static dictionary—the finite airport lookup formerly in `location.service.ts`—moved to `src/constants/location.constants.ts` as `AIRPORTS_BY_IATA` using `as const satisfies`; no other service `Readonly<Record>` maps existed.
+**Contract/proof:** Express, authenticated OpenAPI (13 paths/29 operations), signed-JWT verification, 35-minute CDG–HEL–NRT CRUD, 422 time/location cases, response Zod parsing, atomic rollback, and two-user trip/document/health RLS isolation all pass.
+**Result:** 9 test files/29 tests plus typecheck, lint, build, formatting, and the domain-boundary probe pass; Fastify/service-map/process-env/console/Prisma greps are empty; no `cadence-web`, PRODUCT/SCHEMA, Prisma-policy, or product-scope change; no commit.
+
+### [api] Step 30 — B2 geographic provenance/schema preparation
+**Prompt:** Prepare the `places + data_sources + place_sources` target model only; no migration, import, RLS SQL, runtime cutover, or web change.
+**Diagnosis:** `DIRECT_URL` has the expected privileged session-pooler shape, but Supabase rejects its tenant/user before password authentication; refresh it from the current project's Connect panel.
+**Schema:** Added string-coded `DataSource` and many-to-one `PlaceSource` provenance models; source identity is unique on `(data_source_id, external_id)` and Place deletion cascades provenance.
+**Canonical boundary:** `places` remains Cadence's canonical location, keeps `iata_code`, and now has many `placeSources`; provider-specific ids and optional raw JSON live only in `place_sources`.
+**Divergence:** Intentionally supersedes `SCHEMA.md`'s `places.provider/provider_place_id` + `PlaceProvider` design; that document and historical migrations remain unchanged.
+**Compatibility:** `LocationService` and `AIRPORTS_BY_IATA` remain unchanged until secured reference data is imported and database-backed regression tests pass.
+**Data/security:** Both CSV sources were header-inspected only; import is deferred. New-table ENABLE+FORCE RLS and authenticated read-only access are deferred to augmentation of the generated migration.
+**Result:** Prisma format/validate, typecheck, lint, and build pass; no migration was generated/applied, no database mutation occurred, and nothing was committed.
+
+### [api] Step 31 — B2 OurAirports normalization and offline timezone resolution
+**Prompt:** Build only the provider-independent normalization boundary, offline coordinate-to-IANA resolver, and OurAirports CSV parser/normalizer; no database writes, import service, SNCF parser, or runtime cutover.
+**Database baseline:** The manually generated/applied `add_place_sources` migration exists; catalog inspection confirms ENABLE+FORCE RLS, authenticated SELECT, and no authenticated writes on both new reference tables.
+**Contract:** Added immutable `NormalizedPlace`/source provenance types with no Prisma, Nest, environment, clock, network, or database dependency.
+**Timezone:** `GeoTzTimezoneResolver` uses local `geo-tz` boundary data and rejects invalid coordinates, zero/multiple matches, and invalid IANA zones; there is no UTC fallback.
+**OurAirports:** A quoted-CSV-safe `csv-parse` parser retains raw source columns; only trimmed non-empty `iata_code` rows enter normalization, with no type or scheduled-service filter.
+**Normalization:** Canonical airport fields and `OURAIRPORTS` provenance are mapped without provider-specific fields leaking into the canonical contract; no PostgreSQL write/import occurs.
+**Dataset proof:** 85,957 total rows; 9,054 non-empty and valid IATA rows; 0 duplicate normalized IATA codes. CDG/HEL/NRT resolve to Europe/Paris, Europe/Helsinki, and Asia/Tokyo from CSV coordinates.
+**Compatibility:** `LocationService` and `AIRPORTS_BY_IATA` remain unchanged; SNCF is the next source-specific parser/normalizer.
+**Result:** typecheck, lint, build, boundary greps, and the zero-write suite pass (8 files/42 tests); hosted fixture-writing integration suites were deliberately excluded by this session's no-database-write constraint; no commit.
+
+### [api] Step 32 — B2 SNCF station parser/normalizer *(reconstructed)*
+**Prompt:** Add the SNCF passenger-station source on the same `NormalizedPlace` + `TimezoneResolver` boundary as OurAirports; offline only, no database write, no `LocationService` cutover.
+**Parser:** Separate semicolon-delimited source parser (`sources/sncf/sncf.parser.ts` + `sncf-row.ts`) for `data/train-stations/gares-de-voyageurs.csv`; it requires all seven source headers (`Nom_Gare`, `Trigramme`, `Segment(s) DRG`, `Position géographique`, `Code commune`, `Code_UIC`, `Id_Gare`) and keeps every raw source column as frozen `rawData` (the normalizer reads four of them).
+**Normalizer:** Stable `Id_Gare` → `externalId`; `Code_UIC` → nullable `externalCode`; `Nom_Gare` → name; coordinates parsed and bounds-checked; `country = FR`, `category = STATION`, `iataCode = null`, `city`/`address = null`; `SNCF` provenance + `rawData`; zone from the same offline resolver, no UTC fallback.
+**Decision:** `src/reference-data/geo` stays a standalone reference-data batch subsystem (parser/normalizer/importer/runner grouped simply), not mixed with HTTP use cases; no `jobs/commands/imports` folder hierarchy, no second generic repository layer.
+**Proof:** Parser/normalizer tests next to the sources. The parser test's full-dataset case (`sncf.parser.test.ts`) already asserts, with the real offline `GeoTzTimezoneResolver`, that all 2,782 rows parse and normalize, with no blank `Id_Gare`/`Nom_Gare`/`Code_UIC`, no invalid coordinates and no duplicate `Id_Gare`/`Code_UIC`; step 37's import then persisted all 2,782.
+**Commit:** the SNCF parser, normalizer and tests were added in `dbef6bc` (2026-09-16), a bundled commit that also carries the step-30 schema, the `add_place_sources` migration and the step-31 resolver/OurAirports code (see the interlude below). The source CSVs arrived earlier in `c0f8198` (2026-09-08, `docs: 🌱 added airports and France train station CSVs`). It is not part of the 2026-09-24 import-pipeline commit.
+**Uncertain:** the original step-32 log entry and its exact test counts were not recovered.
+
+### [api] Interlude — Repository records replaced by Prisma models *(reconstructed, unnumbered)*
+**Change:** Repository/service outputs now return generated Prisma models instead of hand-written `*Record` types (Profile first, then Travelers, Location, Trips, Bookings, BookingTravelers, Participants). Repository interfaces, `*PersistenceInput` input types and the explicit HTTP response mapper (`api-response.mapper.ts`) are kept; JSDoc added on significant functions.
+**Commit:** `refactor: ♻️ replace repository records with Prisma models` (`dbef6bc`, 2026-09-16). It is a bundled commit: besides this refactor it adds the step-30 Prisma schema change, the `20260910095900_add_place_sources` migration, `normalized-place.ts`, the offline timezone resolver, the OurAirports and SNCF parsers/normalizers with their tests (steps 31–32) and the `csv-parse`/`geo-tz` dependencies. Exact test counts not recovered.
+
+### [api] Step 33 — Privileged, transactional, idempotent `PlaceImportService` *(reconstructed)*
+**Prompt:** Persist already-normalized `NormalizedPlace` values; no CSV or HTTP dependency, no runtime RLS path, no cron, no runner yet.
+**Service:** `src/reference-data/geo/place-import.service.ts` upserts the `DataSource` by unique `code` (name = code when absent), keys idempotency on `(dataSourceId, externalId)`, creates canonical `Place` + `PlaceSource` for a new identity or updates both (stable IDs, refreshed `lastSyncedAt`) for a known one; `importPlaces` runs one interactive transaction per call and sets no timeout itself (the privileged client's setting applies — step 37).
+**Scope guard:** No fuzzy or cross-provider merge; the canonical model can hold several sources later, but no matching policy exists yet.
+**Tests:** 6 focused tests (create/update/idempotence/multi-source/rollback/boundary). Pre-existing participant-mapper typecheck/lint blockers fixed in `api-response.mapper.ts` and `booking-traveler.service.ts`.
+**Result:** typecheck/lint/build green; 12 files/63 offline tests. The unfiltered suite was blocked before auth by `ENOTFOUND tenant/user` (Supabase project unavailable); no database write.
+
+### [api] Step 34 — Session 1: manual `pnpm import:places` runner *(reconstructed)*
+**Prompt:** Orchestrate both datasets through the existing service; one file directly under `src/reference-data/geo`; no AppModule/controller/route/Nest wiring/cron.
+**Files:** `import-places.ts` (read CSV → parser → normalizer → `PlaceImportService`; Prisma cleanup in `finally`, non-zero exit on failure, summary counters only), `import-places.test.ts` (3 offline tests at this commit; 7 at HEAD after steps 36–37), `package.json` (`import:places` script: `tsx src/reference-data/geo/import-places.ts`).
+**Result:** typecheck/lint/build green; 13 files/66 offline tests, 9 focused geo tests; `pnpm run` shows the script; the import itself was not executed.
+**Commit:** steps 33 + 34 grouped as one feature: `feat: ✨ added privileged place import pipeline` (`a54d100`, 2026-09-24); it adds only the service, the runner, their tests, the script and the two blocker fixes of step 33.
+
+### [api] Step 35 — Session 2: first real smoke import *(reconstructed)*
+**Branch:** `feature/location-service`. Probe `DIRECT_URL` read-only first; never write reference data through `DATABASE_URL`/`rls_client`/RequestAuth/`RlsUnitOfWork`.
+**First attempt:** blocked before authentication by `FATAL: (ENOTFOUND) tenant/user postgres.<project-ref> not found` — the Supabase project had been deactivated. Zero writes.
+**Second attempt (after reactivation):** `DIRECT_URL` connects as `postgres` (`rolbypassrls=true`, `rolsuper=false`). Six real CSV rows (CDG, HEL, NRT; Paris Gare de Lyon, Marseille Saint-Charles, Brest) imported twice through the pipeline: 0/0/0 → 2/6/6 → 2/6/6 (DataSources/Places/PlaceSources), IDs and `rawData` stable. The six rows stay in the database.
+**Tests:** 13 files/66 offline green; full suite 72 pass / 4 fail — stale test assumptions (NRT hardcoded as Tokyo, incomplete RLS catalog list, two downstream failures from an unassigned `tripId`), not data errors.
+**Finding:** the runner defaulted to Prisma's `DATABASE_URL` (`rls_client`); the smoke proved the service, not yet the safety of `pnpm import:places` → step 36.
+
+### [api] Step 36 — Session 3A: runner hardening and live-test isolation *(reconstructed)*
+**Runner:** `runPlaceImportCli` passes `options.directUrl ?? process.env["DIRECT_URL"]` through `requireDirectUrl` (trimmed, non-empty, else it throws "DIRECT_URL must be configured for the privileged place import") before `createPrivilegedDatabase` builds `new PrismaClient({ datasources: { db: { url: directUrl } }, … })`, so it fails before building a client or importing if missing; an injected `database` (test seam) skips the check. `package.json`'s script is just `tsx src/reference-data/geo/import-places.ts` — no env-file flag; the runner loads `.env` itself via `dotenv`. Offline tests prove `DIRECT_URL` wins even when `DATABASE_URL` points at `rls_client`. Runtime Prisma/RLS unchanged.
+**Tests:** RLS catalog assertion now includes `data_sources`/`place_sources`; NRT expected as canonical Narita (`crud.integration.test.ts`: destination city `Tokyo` → `Narita`); targeted 15 s timeout for the 85,957-row OurAirports dataset test, assertions unchanged. The six real references were not deleted. **Uncertain:** the handoff's "first CRUD test assigns its `tripId`" has no matching edit in this commit's diff — `tripId = tripBody.id` already existed in the first commit and the only CRUD change is the `Narita` expectation.
+**Result:** 13 files/68 offline, 16 files/78 full (10 live), typecheck/lint/build green; database still 2/6/6; `pnpm import:places` not run.
+**Commit:** `fix: 🗃️ use privileged database for place imports` (`4076f6b`, 2026-09-29). PR `feature/location-service` → `dev` merged 2026-10-11 at this commit (`origin/dev` merge commit `201d330`, parents `7235fa8` and `4076f6b`).
+
+### [api] Step 37 — Session 3: full reference import *(reconstructed; number assigned in step 39)*
+**Blockers:** (1) `ENOTFOUND tenant/user` again → project restored, read-only probe re-run before any write. (2) 31 of 9,054 eligible airports resolve to several IANA zones (e.g. CN-0237/HQL: `Asia/Shanghai` vs `Asia/Urumqi`) — 9,054 is asserted by `ourairports.parser.test.ts`; 31 comes from the import run via the handoff and was not re-derived offline (the CN-0237/HQL case in the tests uses a stubbed resolver). (3) One transaction per source hit Prisma's 5 s timeout and rolled back (DB stayed 2/6/6).
+**Timezone policy:** a single zone is used; several zones require a verified explicit override, looked up by stable `ident` (`byIdent`) and then by IATA code (`byIata`), which must be among the resolver's candidates and a valid IANA zone (otherwise `OurAirportsDataQualityError` — a hard failure, not a rejection); with no override the airport is a counted, reported rejection. No first-candidate, per-country or UTC guess. The production override map — `verifiedTimezoneOverrides` in `src/reference-data/geo/sources/ourairports/ourairports.normalizer.ts`, typed `OurAirportsTimezoneOverrides` — has both `byIdent` and `byIata` empty → the 31 airports are intentionally not imported. The resolver itself (`timezone/timezone-resolver.ts`) only throws `AmbiguousTimezoneError` with the candidates; it holds no overrides.
+**Scaling:** all in `import-places.ts`: batches of 50 Places (`PLACE_IMPORT_BATCH_SIZE`), at most 8 batches in flight (`PLACE_IMPORT_CONCURRENCY`), and a 180 s interactive-transaction timeout (inline literal `transactionOptions: { timeout: 180_000 }` in `createPrivilegedDatabase`, no constant name; the two constants are file-local, not exported). A batch is the atomic unit; an interrupted run (400 rows committed) resumed idempotently, no reset. An earlier "60 s" figure in this entry was wrong: no 60 s value exists in the code or its git history.
+**Result:** two full imports via `DIRECT_URL`, each 9,023 OurAirports + 2,782 SNCF = 11,805; PostgreSQL 2 DataSources / 11,805 Places / 11,805 PlaceSources; second run created nothing; the six smoke ID pairs unchanged. 75 offline / 85 full tests; one hosted CRUD timeout 5 → 30 s, assertion unchanged.
+**Commit:** `feat: 🗃️ complete reference data import pipeline` (`1bedffa`, 2026-10-11, after the merge to `dev`); it introduces the override mechanism, `AmbiguousTimezoneError` and the batching/concurrency/timeout constants (none exists at `4076f6b` or earlier).
+
+### [api] Step 38 — Session 4A: database-first location lookup *(reconstructed; number assigned in step 39)*
+**Prompt:** PostgreSQL as primary source, `AIRPORTS_BY_IATA` kept as fallback; no SNCF/UIC lookup or search API; public contracts unchanged.
+**Finding:** `LocationService` was already database-first via `ILocationRepository`/`PrismaLocationRepository`; no service rewrite (`location.service.ts` is untouched by the commit). Actual change (3 lines): `findByIataCode` in `src/repositories/prisma/prisma-location.repository.ts` now filters `category: "AIRPORT"`; `findByCoordinates` is unchanged and not category-restricted. Fallback path in `LocationService.resolve`: coordinates → database only, no fallback; IATA → `findByIataCode`, and a non-null place is returned through `toResolvedLocation` (missing city/country or an invalid zone throws `UnresolvedTimezoneError`, never falls back); only when the repository returns `null` AND `isKnownIataCode` is true is `AIRPORTS_BY_IATA` used (`placeId: null`); an unknown code throws.
+**Tests:** DB priority for CDG/HEL/NRT (Narita), fallback only on a repository miss, unknown code, coordinates, and an invalid stored timezone must fail (never fall back to static data); focused 12/12 (the static count matches: 10 in `location.service.test.ts` — 7 plain plus one 3-airport `it.each` — and 2 in `prisma-location.repository.test.ts`; re-run in the step 40 follow-up, all passing). Live CRUD confirms canonical names and non-null Place IDs on trip and booking.
+**Result:** 87 offline / 97 full tests, typecheck/lint/build green (one guard-setup timeout passed on a sequential rerun). `AIRPORTS_BY_IATA` still present, miss-only. No new import.
+**Commit:** `test: ✅ validate database-backed location resolution` (`3b4d536`, 2026-10-11, on `feature/location-service`, not merged to `dev` — only `feature/location-service` and `origin/feature/location-service` contain it).
+
+### Step 39 — Tracker reconstruction (documentation only)
+**Why:** the live `CADENCE.md` updated through step 38 was lost; only the 2026-08-22 (step 24) and 2026-09-10 (step 31) copies survived.
+**Sources:** the step-31 copy (kept verbatim above), the 2026-11-26 project handoff (Codex reports, prompts, test counts, DB counts), and the `cadence-api` git history seen on 2026-12-04.
+**Certain:** commits and dates; DB counts; test counts per session; the timezone/batching/DIRECT_URL decisions.
+**Not certain:** original wording of steps 32–38; step-32 test counts; exact names of the override map and concurrency constants; which commit carries steps 30–32 code. Verify against the repo, never rewrite the code to match this file.
+**Git state (2026-12-04):** `main` at the 2026-08-27 first commit; `dev` = merge of `feature/location-service` at step 36; `feature/location-service` ahead with steps 37–38; no Session 4B commit.
+**Files:** `CADENCE.md` only; no code change.
+
+### Step 40 — Verification of the reconstructed steps 32–38 against the repository (documentation only)
+**Scope:** `feature/location-service` at `3b4d536` (= `origin/feature/location-service`; remote refs not re-fetched); tracked files clean, untracked only `CADENCE.md` and macOS `._*` files. Only `CADENCE.md` was edited: no code/schema/migration/dataset/test/config change, no database access, no commit.
+**CONFIRMED:** the `import:places` script and `DIRECT_URL` enforcement; `findByIataCode` restricted to `AIRPORT`; fallback reached only on a repository miss for a known code; batch size 50 and concurrency 8; override map exists and is empty; hashes/dates for steps 33–34 (`a54d100`), 36 (`4076f6b`), 37 (`1bedffa`), 38 (`3b4d536`); `dev` merge `201d330` at `4076f6b`; 20 models/16 enums; SNCF field mapping; 6 (step 33) and 3 (step 34) tests at `a54d100`; the 12 step-38 tests (10 in `location.service.test.ts` + 2 in `prisma-location.repository.test.ts`; run and passing in the follow-up below).
+**CORRECTED:** transaction timeout is 180 s, not 60 s (no 60 s value in code or history); the override map lives in `sources/ourairports/ourairports.normalizer.ts` (not `timezone/`) and is keyed by `ident` then IATA; the OurAirports/SNCF/timezone code and the `add_place_sources` migration landed in `dbef6bc` (2026-09-16), not the 2026-09-24 commit (resolves step 39's open question); batching/timeout/concurrency live in `import-places.ts`, not the service; the SNCF parser requires 7 headers (the normalizer reads 4) and its 2,782-row proof is an offline test; the tree gained `normalized-place.ts`.
+**Still uncertain:** original step 32–38 wording and historical test counts (the 87 offline total is reproduced by the follow-up run; the 97 full total is only statically consistent — 87 + 10 hosted `it(` call sites, no `it.each` there — and needs the hosted suites); the handoff's "first CRUD test assigns its `tripId`" (no such diff in `4076f6b`); the 31 ambiguous airports and every database count/smoke result (steps 35, 37 — database-only, not re-derivable offline).
+**`AIRPORTS_BY_IATA` references (8 hits, 3 files):** `src/constants/location.constants.ts:8` (definition), `:89` (`KnownIataCode` type), `:92` (`isKnownIataCode`); `src/services/location.service.ts:3` (import), `:71` (doc comment), `:115` (fallback lookup); `src/services/location.service.test.ts:2` (import), `:98` (`...AIRPORTS_BY_IATA.NRT`). Related, not matching the grep: `isKnownIataCode` is imported at `location.service.ts:4` and used at `:109`.
+**Checks (follow-up run, same day, once the toolchain was installed; the first pass had no `node_modules`/generated client/Node and exited 127):** HEAD `ff9d141` (touches only `CLAUDE.md`), tracked files clean; Node v24.19.0 (`~/.nvm/versions/node/v24.19.0`, not on the default shell PATH — its `bin` was prepended per command) and pnpm 11.22.0. `pnpm typecheck` (`tsc --noEmit`), `pnpm lint` (`eslint .`) and `pnpm build` (`nest build`) all **exit 0**.
+**Offline tests:** no script or config selects the offline subset (`pnpm test` = unfiltered `vitest run`; `vitest.config.ts` includes `src/**/*.test.ts` and loads `.env`), so the 15 files (18 in total, minus the three `describe.skipIf(!hasRlsRuntimeEnvironment())` suites `crud.integration`, `rls.integration`, `rls.policies.integration`) were passed explicitly to `pnpm exec vitest run`, with `DATABASE_URL`/`DIRECT_URL`/`RLS_CLIENT_PASSWORD` unset (no `.env` here, only `.env.example`). Result: **14 of 15 files passed; 85 tests passed, 0 failed, 2 not run** (skipped after the failing suite's `beforeAll` threw). The failing file is `src/__tests__/openapi.contract.test.ts`: `Error: Invalid environment configuration: DATABASE_URL: Invalid input: expected string, received undefined; RLS_CLIENT_PASSWORD: Invalid input: expected string, received undefined` (`src/config/environment.schema.ts:45`, via `ConfigModule.forRoot` at `src/app.module.ts:23`, imported at the test's line 8), then `TypeError: Cannot read properties of undefined (reading 'close')` in `afterAll` (:138), a consequence. **Classification: environment** (no local `.env`) — not toolchain, not a regression; no code touched.
+**Diagnostic, nothing written to disk:** the same 15 files with inline placeholder env (`DATABASE_URL=postgresql://postgres.<ref>:placeholder@placeholder-host.pooler.supabase.com:6543/postgres`, `RLS_CLIENT_PASSWORD=placeholder`) gave **15/15 files, 87/87 tests passed**. The test replaces `PrismaService` with `{}`, the only `$connect()` site (`src/repositories/prisma.service.ts:33`), and the host does not exist, so no database connection was made. A first placeholder with a non-Supabase host failed on `DATABASE_URL must target this project's Supabase database` (`src/config/database.config.ts:73`, via `auth.config.ts:15`) — same cause. Never export these variables around a bare `pnpm test`: the three hosted suites would then run against the database. Hosted suites were not run.
+**CLAUDE.md:** `CLAUDE.md` in `cadence-api` now reads `See [../cadence-docs/CADENCE.md](../cadence-docs/CADENCE.md) …` — the tracker lives in the `cadence-docs` repo (chore commit `ff9d141`, 2026-12-09, on `feature/location-service` and `origin/feature/location-service`; one file changed).
+
+### [api] Step 41 — `dist/` missing the generated Prisma client (`pnpm dev` / `node dist/main` crash)
+**Scope:** `feature/location-service` at `ff9d141`, Node 24.19.0 / pnpm 11.22.0. One config change, uncommitted: `nest-cli.json`. No change to code, Prisma version, schema, migrations, tests or business logic. The `.gitignore` edit (`._*`) already pending at the start is not part of this step.
+**Cause (confirmed, reproduced):** the client is generated as plain JS into the gitignored `src/generated/prisma` (27 files, 29 MB: `.js`, `.d.ts`, the 21 MB native engine `libquery_engine-darwin.dylib.node`, the wasm engine, `runtime/`, `schema.prisma`). `tsconfig` has no `allowJs`, so `nest build` emits only compiled `.ts` and `dist/generated/` never existed, while `dist/repositories/prisma.service.js:16` does `require("../generated/prisma")`. On the existing build, `node dist/main.js` failed with `Cannot find module '../generated/prisma'`. `pnpm build` itself exits 0 (types resolve through the `.d.ts`), which hid it; `pnpm dev` runs the same `dist/`; Vitest runs from `src/`, so tests were unaffected.
+**Fix:** `nest-cli.json` → `compilerOptions.assets: [{ "include": "generated/**/*", "watchAssets": true }]`. Nest copies the folder (path relative to `sourceRoot`) to `dist/generated/…` on build and in `--watch`; no import moved or rewritten. It needs the client generated first (`pnpm db:generate`), as `typecheck` already does. Only the darwin engine exists (no `binaryTargets` in the generator block); a Linux deploy would need that — not addressed here.
+**Proof — build:** `pnpm typecheck`, `pnpm lint`, `pnpm build` exit 0. `dist/generated/prisma` holds the 27 files, each byte-identical to its source by `cmp`, engine included (this external drive also writes `._*` AppleDouble files beside them; gitignored).
+**Proof — boot, real `.env`, hosted database:** `node dist/main.js` logged `Nest application successfully started` with no error or warning, and `GET /health` answered 200 `{"ok":true,…}`; `PrismaService.onModuleInit` connects as `rls_client` and throws unless it is non-superuser and non-BYPASSRLS, so a successful start means that check passed (read-only `SELECT … FROM pg_roles`). `pnpm dev` (`nest start --watch`) did the same with 0 compile errors and recreated `dist/generated/prisma` after its `deleteOutDir`. Both were stopped; port 3001 was free afterwards.
+**Proof — offline tests (15 files):** run during an overload of the machine (load average 100–385 from other projects' processes, swap 7.4 of 8.7 GB, data volume down to 259 MiB free). Every run after the change with default settings failed only on timeouts (the OurAirports and SNCF dataset tests, which took 5–6 s on a quieter machine and have a 15 s / 5 s limit; `openapi.contract`'s 10 s hook) or `ENOSPC` writing Vitest's temp files, never on an assertion. With `--testTimeout=120000 --hookTimeout=120000 --maxWorkers=2` (CLI flags only): 14 files / 86 tests passed, and `evaluate.test.ts` (hit by `ENOSPC`) passed alone, 1/1 — **15/15 files, 87/87 tests, but across two relaxed runs, not one default-settings run**. Baseline before the change (step 40 follow-up): 15/15, 87/87 in a single run. Vitest does not read `nest-cli.json` or `dist/`.
+**Open / next:** re-run the 15 files with default settings once the machine has free disk and normal load. Step 42 = Session 4B, the `AIRPORTS_BY_IATA` removal.
+
 ---
 
 ## ✅ Checklist by domain
 
 ### API & web scaffolds (Phase 0)
-- [x] `cadence-api` scaffold — Fastify + `fastify-type-provider-zod` + `@fastify/cors` + `@fastify/swagger`, layered `routes/controllers/services/domain/repositories`, standalone install/typecheck/lint/test, `GET /health` verified running
+- [x] `cadence-api` scaffold — NestJS 11 on the default Express adapter, layered `controllers/services/repository interfaces/Prisma repositories/domain`, standalone install/typecheck/lint/test/build, `GET /health` verified public (migrated from Fastify in step 29)
 - [x] `cadence-web` scaffold — Next.js 16 + TypeScript + Tailwind v4, standalone install/typecheck/lint/build verified (front-end foundation built on top in step 9, see below)
-- [x] ESLint boundary rule guarding `src/domain` (no Prisma, no Fastify, no `../repositories`, no `node:*`), re-verified after the split
+- [x] ESLint boundary rule guarding `src/domain` (no Prisma, NestJS/Express, repositories, or `node:*`), fire-verified after the Nest migration (step 29)
 - [ ] CI pipeline (no `.github/workflows` in either repo yet)
-- [ ] Supabase project provisioned (Postgres + Auth + Storage)
+- [x] Hosted Supabase PostgreSQL project provisioned; runtime transaction-pooler and migration session-pooler connections verified (step 25)
+- [x] Supabase Auth verification and request identity context — cached project JWKS, explicit issuer/audience/expiry/role checks, global Nest guard + public/current-auth decorators, account/traveler split (steps 26/29)
+- [ ] Supabase Storage integration
 - [ ] Environment/secrets management strategy (`cadence-api/.env.example` keys defined; no secrets manager decided yet)
 
 ### Front-end foundation (cadence-web, Phase 0-adjacent)
@@ -274,8 +431,8 @@ The rule was already declared in step 3's `eslint.config.mjs`; this confirms it 
 - [x] shadcn/ui shell — button/card/dropdown-menu/avatar primitives (+badge/skeleton/alert, step 10), Tailwind v4 design tokens (base-nova preset), sidebar nav (all 5 links real: Trips/Calendar since step 10, Travelers/Documents/Expenses since step 14)
 - [x] `lib/time` Luxon module + ESLint `no-restricted-globals(Date)` ban, both the rule and its `lib/time` exception fire-verified
 - [x] Typed mock data scaffolding — `lib/api/types.ts` + `lib/api/mocks.ts`; now consumed by the Trips/Calendar screens (step 10)
-- [ ] Typed API client generated from cadence-api's OpenAPI document (deferred — no real routes to generate from yet)
-- [ ] Health page proving env → client → TanStack Query → render end-to-end (deferred alongside the API client)
+- [ ] Typed API client generated from cadence-api's OpenAPI document (the authenticated document and real core routes now exist after step 28; generation is the next web integration session)
+- [ ] Health page proving env → client → TanStack Query → render end-to-end (now unblocked by step 28's OpenAPI document)
 
 ### Trip & Calendar screens (cadence-web, mock-data phase, ahead of Phase 1 schema)
 - [x] `/trips` list — cards (destination, dates, participants, violation badge), loading skeleton, error + retry, empty state
@@ -333,11 +490,20 @@ The rule was already declared in step 3's `eslint.config.mjs`; this confirms it 
 - [ ] Dark mode re-verification — `.dark` tokens in `app/globals.css` left untouched; no toggle is wired anywhere in the app (unreachable), so this is dead code until a toggle exists — now also covers the navbar/hero, both pure Tailwind tokens so they'd need the same re-check
 
 ### Schema & data (Phase 1)
-- [ ] Prisma schema: `profiles`, `trips`, `trip_participants`, `bookings`, `booking_travelers` — `bookings`' polymorphic `details` JSONB column should follow `cadence-web/lib/api/types.ts`'s `BookingDetails` discriminated union (step 23; `FlightDetails` fully specified, 5 others minimal) as its starting shape, checked against real usage once this schema is designed for real
-- [ ] Prisma schema: `traveler_profiles`, `traveler_dietary`, `traveler_health`, `places`, `route_legs`, `country_rules`, `travel_documents`, `family_links`, `expenses`, `expense_shares`, `raw_ingestions`
-- [ ] RLS explicitly enabled on every table (Prisma migrations do not enable it)
-- [ ] Row Level Security policies for trip sharing
-- [ ] Manual CRUD UI (create trip, add booking)
+- [x] Prisma schema (step 25) — all 18 models and 17 enums from `docs/SCHEMA.md`, PascalCase in Prisma and mapped to the specified snake_case tables/columns; `bookings.details` is JSONB for the discriminated type payload
+- [x] Relations and database invariants (step 25) — every specified `onDelete`, index and unique, plus the hand-written booking partial unique index and trip/booking/family-link CHECK constraints
+- [x] Initial hosted migration + seed (step 25) — `prisma migrate dev --name initial_schema`, explicit `prisma generate`, and idempotent hostile Tokyo seed all pass
+- [x] RLS explicitly enabled and forced on all 18 application tables (step 25), catalog-verified `true/true`; runtime now connects as non-BYPASSRLS `rls_client` with SELECT-only table grants (step 26)
+- [x] Verified request identity reaches PostgreSQL transaction-local claims (step 26) — `profiles.id` account and nullable linked `traveler_profiles.id` remain distinct; hosted test proves `current_user=rls_client` and zero visible trips without policies
+- [x] Row Level Security policies on all 18 tables (step 27) — accepted trip sharing, explicit document permission, owner/account-only health/dietary/medication, read-only references, and rejected out-of-scope writes live-tested with two authenticated users
+- [x] Core manual CRUD API (steps 28/29) — operation-specific Zod/Nest DTOs and layered RLS-backed controllers/services/repository interfaces/Prisma implementations for profiles/travelers, trips/participants, and bookings/booking travelers; authenticated 13-path/29-operation OpenAPI plus a two-leg flight HTTP integration pass. Profile deletion belongs to the future Supabase Auth account-deletion flow; documents and expenses deliberately remain in their later domains.
+- [x] B2 geographic provenance target-schema preparation (step 30) — `Place` stays canonical with `iata_code`; string-coded `DataSource` + many-source `PlaceSource` replace the old single-provider fields in the Prisma target; no importer or runtime cutover yet
+- [x] B2 geographic provenance migration/security (step 31 baseline) — the manually generated/applied `add_place_sources` migration (`prisma/migrations/20260910095900_add_place_sources`, file added in `dbef6bc`) has ENABLE+FORCE RLS, authenticated SELECT-only policies/grants, and no authenticated writes on `data_sources` or `place_sources`, verified from PostgreSQL's catalog
+- [x] B2 OurAirports normalization foundation (step 31) — provider-independent immutable `NormalizedPlace`, offline `geo-tz` coordinate resolution with no UTC fallback, quoted-CSV parsing, exact non-empty-IATA filtering, provenance retention, and full-dataset/CDG/HEL/NRT regression proof; no database import
+- [x] B2 SNCF normalization (step 32) — semicolon-CSV parser + normalizer on the same `NormalizedPlace`/offline timezone boundary; all 2,782 stations normalize
+- [x] B2 privileged idempotent import (steps 33–37) — `PlaceImportService` keyed on source identity, manual `pnpm import:places` runner forced onto `DIRECT_URL`, batched + resumable; two full runs: 2 DataSources / 11,805 Places / 11,805 PlaceSources; 31 ambiguous-zone airports intentionally excluded (no verified override yet — `verifiedTimezoneOverrides` in `ourairports.normalizer.ts` is empty)
+- [x] B2 database-first location lookup (step 38) — `LocationService` → `ILocationRepository`/`PrismaLocationRepository`, IATA restricted to AIRPORT places; invalid stored zones fail instead of falling back
+- [ ] B2 retire the static `AIRPORTS_BY_IATA` fallback (Session 4B) — prove PostgreSQL covers every legitimate usage, then delete the constant; no new import, no contract change
 
 ### Rules engine (Phases 2–3, core product)
 - [x] `evaluateTrip(ctx): Violation[]` skeleton in `cadence-api/src/domain/engine` (returns `[]`; no rules implemented yet, deterministic — `now` is a ctx field, never read from the clock)
@@ -352,12 +518,12 @@ The rule was already declared in step 3's `eslint.config.mjs`; this confirms it 
 - [ ] Private Supabase Storage bucket + short-TTL signed URLs
 - [ ] Client-side AES-GCM encryption (PBKDF2 key derivation)
 - [ ] Encrypted document numbers in DB
-- [ ] Separate trip-sharing vs. document-sharing permissions
-- [ ] Separate table + policies for health/mobility data
+- [x] Separate trip-sharing vs. document-sharing permissions (step 27) — accepted VIEWER B sees A's trip but not A's passport while `can_view_documents=false`
+- [x] Separate table + policies for health/mobility data (step 27) — health, dietary, and medication rows remain owner/account-only even between accepted trip participants
 - [ ] Family C — Documents & formalities rules
 
 ### Expenses (Phase 5)
-- [ ] Expense/payer/split model with `fx_rate` + `amount_base` snapshot
+- [x] Expense/payer/split schema with `fx_rate` + `amount_base` snapshot (step 25; service logic and real CRUD remain)
 - [ ] Balance-simplification (min-transfers) algorithm
 - [ ] Family G — Money rules
 
@@ -378,21 +544,21 @@ The rule was already declared in step 3's `eslint.config.mjs`; this confirms it 
 
 ## 📊 Progress
 
-**Overall: ~18%** (`cadence-api` — Fastify, layered `routes/controllers/services/domain/repositories`, `evaluateTrip` skeleton + MIN/MAX/ANY helper, Prisma connection with zero models, `GET /health` running for real — and `cadence-web` — Next.js 16 + Tailwind v4 with a coral top navbar, a coral/warm-yellow visual identity, six fully working screens (Trips, Calendar, Cadencers, Documents, Expenses) plus a tabbed `/inbox` (review queue + Cadencer requests + trip invitations, unread-count badge) against mock data, mutations for trips/bookings/traveler profiles/Cadencer connections/tickets/trip invitations, a Person directory with exact-handle search, a trip-detail mini calendar, a booking detail sheet with generic per-booking-type Tickets, and, step 23, a `BookingDetails` discriminated union with a fully-specified `FlightDetails` (multi-leg segments, layovers, per-traveler seats/baggage) rendered in that sheet and entered through one shared form for both manual entry and extraction correction, and, step 24, a shell-level centered max-width container with responsive margins on every page. Still no database schema, no rules, no real API client)
+**Overall: ~33%** (recomputed in step 39: B2 is done except the static-fallback removal — SNCF normalization, the privileged idempotent import (11,805 places) and the database-first `LocationService` are proven; only Session 4B remains in B2. `cadence-api` retains its hosted PostgreSQL/RLS foundation and authenticated core CRUD/OpenAPI slice; `cadence-web` remains the mature mock-data UI through step 24, while its generated client, document/expense APIs, Storage, and actual rule families remain.)
 
 | Domain (checklist section) | Phase | Progress |
 |---|---|---|
-| API & web scaffolds | 0 | 40% (both repos install/typecheck/lint standalone, `cadence-api` runs and serves `GET /health`, `cadence-web` builds; local Supabase CLI scaffold + first RLS-role migration exist but no project is actually provisioned — Docker unavailable; CI pipeline and secrets strategy remain) |
-| Front-end foundation | 0-adjacent | ~70% (5 of 7: env, TanStack Query, shell, time module + Date ban, typed mock scaffolding done; typed OpenAPI client and the health page are deferred until `cadence-api` has real routes) |
+| API & web scaffolds | 0 | ~63% (5 of 8, recomputed unchanged: both repos scaffolded; API now NestJS + Express with its domain boundary enforced; hosted Supabase PostgreSQL and verified Supabase Auth context remain complete; Storage, CI, and a secrets strategy remain) |
+| Front-end foundation | 0-adjacent | ~70% (5 of 7: env, TanStack Query, shell, time module + Date ban, typed mock scaffolding done; step 28's real OpenAPI routes now unblock the typed client and health page) |
 | Trip & Calendar screens | mock-data phase | 100% (11 of 11: Trips list, Trip detail, Calendar month view, hostile mocks, dev error/empty toggles, a typed `NotFoundError`, the Cadencers/Documents/Expenses screens — step 14 —, step 17's forms & mutations, step 19's trip detail mini calendar, step 22's booking detail sheet, and, step 23, flight booking details rendered in that sheet, all done and browser-verified) |
 | Tickets & trip invitations | mock-data phase | 100% (3 of 3: generic per-booking-type Tickets with upload/assign/group-by-holder/Unassigned-block/empty-state, the one-step-vs-two-step ticket-triggered trip invitation flow, and the `TripInvitation` model itself with a seeded incoming invitation, all done and browser-verified — step 22) |
 | Mutations & booking import | mock-data phase | ~92% (12 of 13: mutation layer, New trip dialog with zone-refusal, the 3-input booking-import UI, confidence triage, the tabbed `/inbox` — review queue + Cadencer requests + trip invitations —, `raw_ingestions` modeling, traveler profile mutations, Cadencer connection mutations, step 22's ticket + trip-invitation mutations, and, step 23, the manual "Add booking" dialog sharing the review queue's own form, all done and browser-verified; only Documents/Expenses mutations remain) |
 | Cadencers, Documents & Expenses screens | mock-data phase | ~88% (7 of 8: all three screens, their mock data, nav, step 19's Travelers forms & mutations, and, step 20, the Person directory + friend-request flow all done and browser-verified; only Documents/Expenses forms remain, out of scope this phase) |
 | Visual design | mock-data phase | 89% (8 of 9: color system, photo banners, trip map — step 15 —, the top navbar and trip detail hero — step 16 —, the mobile/tablet responsive audit — step 21 —, and, step 24, the page-shell max-width/margins and the mini calendar's mobile centering, all done and browser-verified; only a dark-mode re-check remains, deferred since no toggle exists to reach it) |
-| Schema & data | 1 | 0% (Prisma is wired — `schema.prisma` has the datasource/generator but no models; RLS mechanism — `rls_client` role + client extension — exists but no tables/policies yet) |
+| Schema & data | 1 / B2 | ~93% (13 of 14: the 18-table schema/RLS/CRUD foundation, the provenance migration, OurAirports and SNCF normalization, the privileged import of 11,805 places and the database-first location lookup are done; only the `AIRPORTS_BY_IATA` removal (Session 4B) remains) |
 | Rules engine (structural + human) | 2–3 | ~29% (2 of 7: `evaluateTrip` skeleton + MIN/MAX/ANY helper; families A/B/D/E and route caching remain) |
-| Document vault | 4 | 0% |
-| Expenses | 5 | 0% |
+| Document vault | 4 | ~33% (2 of 6: document sharing is separate from trip sharing, and health/mobility/dietary/medication have stricter owner/account-only policies; Storage, client encryption, encrypted numbers, and Family C remain) |
+| Expenses | 5 | ~33% (1 of 3: normalized expense/payer/share schema with frozen FX/base amounts exists; service-side balance simplification and Family G rules remain) |
 | LLM parsing | 6 | 0% |
 | Mobile | later | 0% |
 
@@ -402,50 +568,83 @@ The rule was already declared in step 3's `eslint.config.mjs`; this confirms it 
 
 Two independent git repos side by side under `Cadence/`, which itself is no longer a repo — `CADENCE.md` and `docs/` are the only things left at that level.
 
+> **Folder names on this machine (2026-12-09):** `cadence-api` = `cadence-backend/`, `cadence-web` = `cadence-ui/`, `docs` = `cadence-docs/` (its own git repo, holding `CADENCE.md` and `docs/PRODUCT.md`, `docs/SCHEMA.md`); `CLAUDE.md` in `cadence-api` now points at `../cadence-docs/CADENCE.md` (step 40). The tree below keeps the logical names.
+
 ```
 Cadence/
 ├── CADENCE.md              — this file: plan, checklist, progress, and session log (updated every session)
 ├── docs/
-│   └── PRODUCT.md          — product specification, French, read-only, never modified by Claude
+│   ├── PRODUCT.md          — product specification, French, read-only, never modified by Claude
+│   └── SCHEMA.md           — authoritative PostgreSQL/Prisma data specification (step 25)
 │
-├── cadence-api/            — git repo: Fastify + Prisma, layered architecture, no shared package
+├── cadence-api/            — git repo: NestJS 11 + default Express adapter + Prisma, layered architecture, no shared package
 │   ├── .env.example          — DATABASE_URL, DIRECT_URL, RLS_CLIENT_PASSWORD, PORT
-│   ├── .gitattributes        — forces LF on .husky/* hook scripts
-│   ├── .gitignore            — includes src/generated/ (Prisma client output)
+│   ├── .gitattributes / .gitignore / .prettierrc
 │   ├── .husky/pre-commit      — runs lint-staged
 │   ├── .nvmrc                 — 24.19.0
-│   ├── .prettierrc
-│   ├── CLAUDE.md               — one line, points at ../CADENCE.md
-│   ├── eslint.config.mjs      — typed linting; src/domain boundary rule (no Prisma, no Fastify, no ../repositories, no node:*, re-verified this step); no-restricted-globals(Date) + its src/domain/time exception
-│   ├── package.json           — plain (no workspace/catalog/turbo); dev(tsx watch)/build/start/lint/typecheck/test/db:*
-│   ├── pnpm-workspace.yaml    — pnpm 11's build-approval record only (allowBuilds for prisma/@prisma/client/@prisma/engines, minimumReleaseAgeExclude); not a real multi-package workspace
-│   ├── prisma/schema.prisma   — postgresql datasource (url/directUrl), generator output → src/generated/prisma, RLS warning comment, no models
-│   ├── supabase/              — local Supabase CLI scaffold, moved in unchanged; Docker unavailable, `supabase start` never ran
+│   ├── CLAUDE.md              — one line, points at ../CADENCE.md
+│   ├── eslint.config.mjs      — typed linting; pure-domain Nest/Express/Prisma/repository/Node boundary + global Date restriction; fire-proved step 29
+│   ├── nest-cli.json / tsconfig.build.json / tsconfig.json — Nest build + strict decorator metadata compiler setup
+│   ├── package.json           — Nest/Express/Zod/Swagger/JWT/Prisma/Luxon runtime; `csv-parse` + offline `geo-tz` reference-data tooling; Vitest/Supertest; no Fastify dependency; (step 34) `import:places` script
+│   ├── pnpm-workspace.yaml    — pnpm 11 build approvals + pinned Nest release-age exclusions; not a multi-package workspace
+│   ├── vitest.config.ts       — Vitest + SWC decorator transform; framework-independent and hosted integration suites
+│   ├── data/                  — immutable source datasets; `ourairports/airports.csv` and `train-stations/gares-de-voyageurs.csv`, never generated or modified by the app
+│   ├── prisma/
+│   │   ├── schema.prisma      — 20 live models: the original 18 plus applied `DataSource`/`PlaceSource`; 16 enums after removing source-only `PlaceProvider`
+│   │   ├── seed.ts            — idempotent Tokyo hostile fixture: 12 bookings, 2 travelers, documents and normalized expenses
+│   │   └── migrations/
+│   │       ├── migration_lock.toml
+│   │       ├── 20260824095949_initial_schema/migration.sql — generated DDL + partial index/CHECKs + forced RLS + REST-role revoke
+│   │       ├── 20260825120000_request_identity_context/migration.sql — non-BYPASSRLS role + private account→traveler resolver
+│   │       ├── 20260825155000_grant_rls_client_table_privileges/migration.sql — SELECT-only grants on 18 app tables; no write grants/policies
+│   │       └── 20260910095900_add_place_sources/migration.sql — provider registry/provenance tables, old single-provider removal, forced RLS, authenticated SELECT-only access
+│   ├── supabase/              — SQL-only role/policy migrations; Docker unavailable, `supabase start` never ran
 │   │   ├── config.toml
-│   │   └── migrations/20260819120432_create_rls_client_role.sql
-│   ├── tsconfig.json          — self-contained strict config (same settings as the old tsconfig.base.json, inlined — no cross-repo extends)
-│   ├── vitest.config.ts
+│   │   └── migrations/
+│   │       ├── 20260819120432_create_rls_client_role.sql — idempotent authenticated-only role bootstrap, password intentionally external
+│   │       ├── 20260825170000_rls_policies.sql — 58 policies, recursion-safe helpers, narrow DML grants across all 18 tables
+│   │       └── 20260825173000_fix_insert_returning_visibility.sql — direct root-row ownership checks for Prisma INSERT...RETURNING
 │   └── src/
-│       ├── app.ts                — buildApp(): Fastify + zod type provider + cors + swagger (OpenAPI) + routes
-│       ├── server.ts              — buildApp().listen({ port })
-│       ├── routes/health.route.ts     — GET /health, Zod response schema
-│       ├── controllers/health.controller.ts — { ok: true, at: <ISO> } via domain time.now("utc")
-│       ├── services/              — empty; business logic from Phase 1 onward
-│       ├── domain/                — PURE: no I/O, no Prisma, no Fastify (moved from packages/shared unchanged)
-│       │   ├── index.ts               — barrel
-│       │   ├── engine/
-│       │   │   ├── types.ts               — Violation type
-│       │   │   ├── evaluate.ts            — evaluateTrip(ctx): Violation[], returns []; now is a ctx field
-│       │   │   ├── aggregate.ts           — aggregateGroupConstraint: MIN/MAX/ANY helper
-│       │   │   ├── evaluate.test.ts / aggregate.test.ts
-│       │   │   └── rules/                 — empty; one rule file per rule from Phase 2 onward
-│       │   └── time/                  — the only module allowed to touch the global Date
-│       │       ├── instant.ts, format.ts, duration.ts, index.ts
-│       ├── repositories/          — the only place that touches Prisma
-│       │   ├── prismaClient.ts        — PrismaClient, Prisma, withRLS, prisma singleton
-│       │   └── rls.ts                 — Prisma Client Extension: SET LOCAL request.jwt.claims; JWT extraction is a TODO
-│       ├── schemas/               — empty; Zod schemas shared between routes and services, Phase 1 onward
-│       └── lib/                   — empty
+│       ├── main.ts / app.module.ts / app.bootstrap.ts — Nest Express bootstrap, global config/auth/Zod/error wiring, CORS/shutdown, OpenAPI generation
+│       ├── auth/
+│       │   ├── jwt.ts / jwt.test.ts — cached Supabase JWKS; ES256/RS256 signature + issuer/audience/expiry/sub/role verification
+│       │   ├── supabase-jwt-verifier.ts — process-scoped injectable verifier; caches keys, never request identity
+│       │   └── types.ts             — RequestAuth: account UUID and nullable traveler UUID remain separate
+│       ├── config/                  — grouped app/auth/database configuration + startup Zod environment validation; compatibility test helpers retained
+│       ├── constants/               — auth/roles/repository tokens + `location.constants.ts` finite `AIRPORTS_BY_IATA` reference — miss-only fallback since step 38, removal pending (Session 4B)
+│       ├── decorators/              — `@Public`, `@CurrentAuth`, and protected-operation OpenAPI metadata
+│       ├── guards/
+│       │   └── supabase-auth.guard.ts / .test.ts — global verified-bearer guard; only exact GET /health is public; identity lookup fails closed
+│       ├── filters/
+│       │   └── api-exception.filter.ts — domain/Zod/Nest/unexpected error mapping without secret leakage
+│       ├── modules/                 — auth, database, profile, traveler, trip/participant, booking/booking-traveler composition
+│       ├── controllers/             — eight thin Nest controllers; exact 13-path/29-operation HTTP surface, including protected OpenAPI
+│       ├── dtos/                    — strict operation-specific Zod/Nest request/response DTOs by common/location/profile/traveler/trip/participant/booking domain
+│       ├── services/                — injectable business orchestration only; explicit RLS use cases, time/location/flight rules, no HTTP/Prisma/static maps
+│       ├── repositories/
+│       │   ├── interfaces/          — persistence-neutral interfaces and input types (incl. `ILocationRepository`); injected via explicit Symbol tokens; outputs are generated Prisma models since the post-step-31 refactor
+│       │   ├── prisma/              — the only Prisma query/mapping implementations for all seven persistence domains; (step 38) `prisma-location.repository.ts` restricts IATA lookup to AIRPORT places
+│       │   ├── prisma.service.ts     — rls_client-only runtime client; startup rejects wrong/superuser/BYPASSRLS sessions
+│       │   ├── rls-unit-of-work.ts  — interactive transaction + transaction-local verified request.jwt.claims
+│       │   ├── identity.repository.ts / types.ts — locked account→traveler lookup and shared persistence transaction/record types
+│       │   ├── rls.integration.test.ts — hosted proof: current_user=rls_client, verified sub present, own seeded trip visible through policy
+│       │   └── rls.policies.integration.test.ts — two-user all-table/trip/document/health/write/reference isolation proof
+│       ├── mappers/                 — explicit persistence-record→validated response DTO mapping; sensitive/internal fields cannot leak
+│       ├── openapi/                 — initialized generated-document holder consumed by protected GET /openapi.json
+│       ├── reference-data/geo/      — standalone reference-data batch subsystem (not an HTTP use case); provider-independent immutable normalized-place contract
+│       │   ├── normalized-place.ts  — immutable `NormalizedPlace` + source-provenance types; no Prisma, Nest, environment, clock, network or database dependency
+│       │   ├── timezone/            — `timezone-resolver.ts` (+ test): offline `geo-tz` coordinate→IANA resolver; rejects invalid coordinates, zero results, invalid IANA zones and ambiguous results (`AmbiguousTimezoneError` carries the candidates), never falls back to UTC; holds no override map
+│       │   ├── sources/ourairports/ — quoted-CSV parser, source row contract, exact non-empty-IATA filter, normalizer, and full-dataset/unit tests; no DB I/O; (step 37) the ambiguous-zone override map is `verifiedTimezoneOverrides` in `ourairports.normalizer.ts` (`byIdent`, then `byIata`; both empty in production)
+│       │   ├── sources/sncf/        — (step 32) semicolon-CSV parser + normalizer: `Id_Gare`→externalId, `Code_UIC`→externalCode, STATION, FR; no DB I/O
+│       │   ├── place-import.service.ts / .test.ts — (step 33) privileged idempotent import keyed on (data source, external id); one interactive transaction per `importPlaces` call, no batching or timeout logic of its own
+│       │   └── import-places.ts / .test.ts — (step 34) manual `pnpm import:places` runner; (step 36) requires `DIRECT_URL` and overrides the Prisma datasource explicitly; (step 37) batches of 50 (`PLACE_IMPORT_BATCH_SIZE`), at most 8 in flight (`PLACE_IMPORT_CONCURRENCY`), 180 s transaction timeout (inline literal)
+│       ├── domain/                  — PURE: no I/O, Nest/Express, Prisma, repositories, or environment access
+│       │   ├── errors/              — application errors mapped only at the HTTP boundary
+│       │   ├── engine/              — Violation types, empty evaluator, MIN/MAX/ANY helper + tests
+│       │   └── time/                — the only module allowed to touch global Date; strict Luxon local/IANA/UTC storage helpers
+│       └── __tests__/
+│           ├── openapi.contract.test.ts — Express adapter, public/protected boundary, bearer scheme, 13 paths and 29 status-preserving operations
+│           └── crud.integration.test.ts — hosted profile→traveler→trip→participant→35-minute two-leg flight, 422 cases, Zod reads, atomic rollback
 │
 └── cadence-web/             — git repo: Next.js front only
     ├── .env.example              — NEXT_PUBLIC_API_URL; declared but unconsumed this session, API client deferred
@@ -523,7 +722,42 @@ Cadence/
         └── inbox/page.tsx          — (step 17) the manual review queue: pending ReviewQueueItems, one ReviewQueueItemCard each, loading/error/empty; (step 20) split into `Tabs`: "To review" (unchanged) and "Requests" (`ConnectionRequestCard` per pending incoming request), each with its own `EmptyState`; (step 22) Requests tab now has two subsections, "Friend requests" and "Trip invitations" (`TripInvitationCard` per pending incoming invitation), only rendered when non-empty; the tab's count and the shared `EmptyState` cover both; (step 23) passes each item's own `trip` (looked up from `tripsById`) instead of just its `name`, for `ReviewQueueItemCard`'s new flight-details fields
 ```
 
-`cadence-web` now has a coral top navbar (hamburger sheet below ~768px, replacing the old sidebar), a coral/warm-yellow visual identity, six fully working screens (Trips, Calendar, Cadencers, Documents, Expenses, and a tabbed `/inbox`: review queue + Cadencer requests + trip invitations) against mock data with loading/error/empty states driven by TanStack Query, destination photo banners, a full-bleed trip detail hero, a trip map, mutations for creating a trip, importing a booking through PRODUCT.md's full confidence-triage pipeline (step 17), creating/editing a traveler's constraint profile (step 19), a global `Person` directory with exact-handle search and a full send/cancel/accept/decline friend-request flow (step 20), a mini calendar on the trip detail page, and — as of step 22 — a booking detail sheet with generic, per-booking-type Tickets (upload, assign, group-by-holder, always-visible Unassigned block) whose holder assignment can trigger a one-step-or-two-step trip invitation, entirely separate from a Cadencer friendship — and, as of step 23, a `BookingDetails` discriminated union (`lib/api/types.ts`) with a fully-specified `FlightDetails` (multi-leg segments, per-endpoint IATA/name/city/terminal/gate/LOCAL time + its own IANA zone, per-traveler seat/baggage/check-in, layovers computed between legs) rendered read-only in the booking detail sheet and editable through one `<BookingFormFields/>` shared by both the new manual "Add booking" dialog and the `/inbox` review-correction form. As of step 24, every page also sits inside AppShell's own centered `max-w-7xl` container with breakpoint-responsive padding — the single place page width/margins are decided — so each `app/**/page.tsx`'s own outer wrapper dropped its horizontal `p-6` down to a vertical-only `py-6` (a mechanical, uniform swap, not called out per file above); TopNav and the trip detail hero are the two deliberate exceptions that stay full-viewport-width. The real API client is still deferred until `cadence-api` has actual routes to build against (see suggested next steps) — swapping it in only touches `lib/api/client.ts`. `cadence-api`'s domain and repositories layers are moved in unchanged from the old monorepo; `services/`, `schemas/`, and `lib/` are empty, ready for Phase 1.
+`cadence-web` remains the complete mock-data UI described through step 24 and was not changed in steps 28–38. `cadence-api` runs the 20-table Phase 1/B2 schema with forced RLS and layered authenticated core CRUD on NestJS + Express. Steps 31–37 add the provider-independent normalization boundary, offline timezone resolution, the OurAirports and SNCF adapters and the privileged import (11,805 places in PostgreSQL); step 38 confirms the database-first `LocationService`, which still keeps the miss-only `AIRPORTS_BY_IATA` fallback until Session 4B. Document/expense APIs, Supabase Storage, invitation-response commands, and the actual rule families remain later sessions.
+
+---
+
+## 🗺️ Geographic provenance architecture (B2, steps 30–38)
+
+`docs/SCHEMA.md` deliberately remains the step-25 specification and still shows `places.provider`, `places.provider_place_id`, and `PlaceProvider`. B2 supersedes only that geographic-source design: historical migrations and the source document are not rewritten.
+
+- `places` remains the canonical location consumed by bookings, runtime services, and the future rules engine; canonical `iata_code` stays indexed there.
+- `data_sources` is a provider registry with a unique string `code`, so adding OURAIRPORTS/SNCF/SNCB/ADIF/OSM or a future provider requires data, not an enum migration.
+- `place_sources` links one canonical place to many external records, owns provider-specific identifiers and optional replay-only `raw_data`, and is unique on `(data_source_id, external_id)`.
+- `raw_data` is provenance only: never business-rule input and never a normal API response.
+- Runtime access for `places`, `data_sources`, and `place_sources` is authenticated SELECT-only through `rls_client`; synchronization uses a privileged connection. `data_sources`/`place_sources` now have catalog-verified ENABLE+FORCE RLS, SELECT policies/grants, and no authenticated write privilege.
+- `NormalizedPlace` is the provider-independent pre-persistence boundary. Source parsers preserve replayable provenance, source normalizers map into this contract, and neither layer imports Prisma or writes to PostgreSQL.
+- OurAirports rows enter normalization only when trimmed `iata_code` is non-empty; all such codes are validated, with no airport-type or scheduled-service filter. IANA zones come from offline `geo-tz` coordinate data and failure is explicit—never UTC fallback.
+- (steps 32–37) Two circuits meet in PostgreSQL: the **batch** (CSV → parser → normalizer → `NormalizedPlace[]` → `PlaceImportService` → privileged Prisma via `DIRECT_URL`) and the **runtime** (controller → service → `LocationService` → `ILocationRepository` → `rls_client` transaction, SELECT-only). The runtime never parses CSVs or uses `postgres`.
+- Source mapping: OurAirports `ident` → externalId, IATA → externalCode + `iataCode`; SNCF `Id_Gare` → externalId, `Code_UIC` → externalCode, `iataCode = null`. Source identity, never name or coordinates, is the idempotency key.
+- Ambiguous zones: one zone → used; several → verified override (`verifiedTimezoneOverrides` in `sources/ourairports/ourairports.normalizer.ts`, looked up by `ident` then by IATA code, and it must be among the resolver's candidates), else a counted rejection; an override that is not a candidate or not a valid IANA zone is a hard `OurAirportsDataQualityError`, not a rejection. The production map is empty, so 31 airports are excluded for now; that means "zone not safely resolved", not "invalid airport".
+- Final proof (2026-10-11): 2 DataSources / 11,805 Places / 11,805 PlaceSources (9,023 airports + 2,782 stations); the second full run created nothing. Equal totals alone are not a no-duplicate proof — audits also check unique source identity, orphans and sampled fields. Do not re-run the full import as a routine check.
+- Code provenance (git, verified 2026-12-09): `c0f8198` (2026-09-08) source CSVs; `dbef6bc` (2026-09-16) schema, `add_place_sources` migration, `normalized-place.ts`, timezone resolver and the OurAirports/SNCF parsers/normalizers (steps 30–32, bundled with the Prisma-model refactor); `a54d100` (2026-09-24) `PlaceImportService`, `import-places.ts` and the `import:places` script (steps 33–34); `4076f6b` (2026-09-29) runner hardening (step 36; last commit in `dev`, merged by `201d330`); `1bedffa` (2026-10-11) full import: batching constants, override mechanism, `AmbiguousTimezoneError` (step 37); `3b4d536` (2026-10-11) AIRPORT-only IATA query and location tests (step 38). Steps 37–38 are on `feature/location-service` only.
+- Not built: station/UIC lookup or place search API, city/POI search, cross-provider matching, automatic dataset refresh/cron, OSM/Google enrichment, `route_legs` population.
+
+---
+
+## 🔀 BookingDetails API/web divergences (step 28)
+
+The six discriminators remain the same (`flight`, `train`, `lodging`, `activity`, `restaurant`, `transport`), and the five non-flight members remain minimal placeholders. The server is authoritative at these deliberate seams:
+
+1. Flight endpoint input accepts IATA + strict ISO local wall-clock time (+ optional terminal/gate); unlike the web model, callers cannot supply `airportName`, `city`, or `ianaZone`. The server resolves and persists/returns those fields, and rejects unknown codes.
+2. Per-leg travelers use `travelerId: UUID | null`, never the web's embedded `Person | null`; normalized `booking_travelers` are synchronized from those IDs so names/handles/passport dates cannot go stale inside JSONB. Conflicting seats across legs collapse to a null booking-level seat while leg seats remain intact.
+3. The API requires uppercase IATA/carrier codes, syntactically valid local datetimes, non-blank optional strings, and no unknown object keys. The web schemas uppercase some values, accept any non-empty local string/empty optional strings, and strip unknown keys.
+4. Booking creation requires a validated `details` member; the web permits absent details for legacy rows and non-flight placeholders, and previously allowed a flight fallback from top-level schedule fields. API reads map invalid/legacy JSONB to `details: null` rather than leaking it.
+5. The API derives the database booking type from `details.type`; the web requires a separate top-level `type`. Current mappings are flight→FLIGHT, train→TRAIN, lodging→ACCOMMODATION, activity→ACTIVITY, restaurant→RESTAURANT, transport→TRANSFER; BUS/FERRY/CAR_RENTAL/OTHER are not createable until the union gains explicit members.
+6. Flight schedules always derive from first departure/last arrival. Non-flight writes send `{ local, location: IATA | coordinates }`; the web sends caller-owned `startLocal`/`ianaZone`/`endLocal`/`endIanaZone`. API responses expose UTC `startAt`/`endAt` plus resolved IANA zones.
+7. The service additionally rejects arrivals before departures, overlapping/out-of-order segments, check-in opening after departure, and differing `confirmationNumber`/`bookingReference`; the web union itself does not enforce those cross-field/timeline invariants.
+8. Web-only `price`/`currency` are absent from booking DTOs because authoritative money is normalized under expenses (later frozen-FX session). Web `needsVerification?: boolean` is the API's explicit `verificationStatus: verified | needs-review`, with optional extraction confidence.
 
 ---
 
@@ -562,7 +796,14 @@ Cadence/
 
 **Why rejected:** Switched to Prisma for developer familiarity and velocity on a solo project. docs/PRODUCT.md is intentionally left unmodified (it's the source spec) — this entry is where that divergence is recorded.
 
-**What we do instead:** Prisma + `@prisma/client`, pinned to 6.19.3 (see step 5). Accepted trade-off: RLS wiring is manual rather than declarative in the schema — a dedicated `rls_client` login role, a Prisma Client Extension (`src/rls.ts`) that runs `SET LOCAL request.jwt.claims` per query, and per-table `ENABLE ROW LEVEL SECURITY` all have to be wired by hand at migration time.
+**What we do instead:** Prisma + `@prisma/client`, pinned to 6.19.3 (see step 5). Accepted trade-off: RLS wiring is manual rather than declarative in the schema — a dedicated `rls_client` login role, the Nest provider in `src/repositories/rls-unit-of-work.ts` that sets verified `request.jwt.claims` with transaction-local scope, and per-table `ENABLE` + `FORCE ROW LEVEL SECURITY` all have to be wired and tested explicitly.
+
+### RLS on Prisma's `_prisma_migrations` table
+**Approach:** Enable and force Row Level Security on every `public` table, including Prisma's migration-history table.
+
+**Why rejected:** `_prisma_migrations` is Prisma CLI infrastructure containing no user data. RLS would block migration bookkeeping, and the table does not exist when Prisma replays application migrations in its shadow database.
+
+**What we do instead:** Keep RLS off on `_prisma_migrations`, exclude it explicitly from application-table RLS verification, and conditionally revoke all table privileges from `anon` and `authenticated` in the initial migration so Supabase's auto-generated REST API cannot reach it.
 
 ### pnpm isolated `node_modules` (default linker)
 **⚠️ Superseded by step 7.** `packages/shared` no longer exists — its code moved into `cadence-api/src/domain`, and each split repo has its own flat `node_modules` with no cross-repo hoisting question.
@@ -580,29 +821,52 @@ Cadence/
 
 **What we do instead:** `cadence-api` (Fastify + Prisma, layered `routes/controllers/services/domain/repositories`) and `cadence-web` (Next.js, empty scaffold) as two separate git repos sharing no package. The rules engine (`evaluateTrip`, MIN/MAX/ANY, time helpers) lives entirely in `cadence-api/src/domain` and is reachable from web — and, later, Expo — only over HTTP. Accepted trade-off: the rules engine is server-only, so no instant client-side violation feedback; front-end types are generated from OpenAPI rather than inferred.
 
+### Fastify runtime in `cadence-api`
+**⚠️ Superseded by step 29.** Steps 7–28 used a standalone Fastify runtime; their implementation-log entries remain the historical record.
+
+**Approach:** Keep Fastify, its plugins/request decorations, route-registration layer, and direct Fastify dependencies for the API runtime.
+
+**Why rejected:** Explicit user decision: the backend owner is not comfortable maintaining Fastify and wants Nest's modules, dependency injection, guards, decorators, and default Express adapter. This was a framework/architecture migration, not evidence that the existing product or RLS design was wrong.
+
+**What we do instead:** NestJS 11 with `@nestjs/platform-express`; global guard/decorators replace the auth plugin, `RlsUnitOfWork` replaces `request.withRLS`, controllers absorb route registration, Zod remains the single contract source through `nestjs-zod`, and Prisma/RLS behavior stays unchanged. Fastify runtime code and direct dependencies are absent.
+
+### Guessing a timezone for ambiguous airports (step 37)
+**Approach:** Pick the first `geo-tz` candidate, a per-country default, or UTC when coordinates map to several IANA zones.
+
+**Why rejected:** A wrong zone silently shifts every local time at that airport and can hide or invent a missed connection — worse than not knowing.
+
+**What we do instead:** Verified explicit override keyed by `ident` (or, as a fallback key, IATA code), chosen among the resolver's candidates; otherwise the row is rejected and counted. The API keeps refusing unresolved airports.
+
+### One all-or-nothing transaction per reference source (step 37)
+**Approach:** Import each full dataset inside a single Prisma interactive transaction.
+
+**Why rejected:** It exceeded Prisma's 5 s transaction timeout on the hosted database and rolled everything back.
+
+**What we do instead:** Batches of 50 Places, at most 8 in flight, 180 s timeout; a batch is the atomic unit and an interrupted run resumes idempotently through source identity. Never run two full importers at once.
+
 ---
 
 ## 🔮 Suggested next steps
 
-1. Provision an actual Supabase project (cloud, or install Docker and run `supabase start` locally) — `cadence-api/supabase/` is currently just the local CLI scaffold plus one migration, never applied anywhere. Wire real `DATABASE_URL`/`DIRECT_URL`, then set `rls_client`'s password via `ALTER ROLE ... PASSWORD` from `RLS_CLIENT_PASSWORD` (see step 6 — the migration creates the role with no password by design).
-2. Design the core Prisma schema (`profiles`, `trips`, `trip_participants`, `bookings`, `booking_travelers`, `traveler_profiles`, `travel_documents`, `expenses`, `expense_shares`, ...) in `cadence-api/prisma/schema.prisma`, run the first `prisma migrate dev`, then `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` + write the trip-sharing policies — this is Phase 1 and unblocks everything else, including `cadence-api/src/schemas` and real request/response DTOs, which are still empty. The `cadence-web` mock types (`lib/api/types.ts`) were deliberately kept close to realistic API shapes (step 9, reaffirmed step 14) so this schema design has a working front-end contract to check itself against.
-3. Build out real routes/controllers/services in `cadence-api` on top of the new schema, and generate a typed client for `cadence-web` from the `@fastify/swagger` OpenAPI document — that's also where the real Supabase JWT extraction (currently a TODO in `src/repositories/rls.ts`) and RLS-role connection get wired end-to-end.
-4. Once step 3 gives `cadence-api` real routes: generate the OpenAPI client into `cadence-web/lib/api/` (`openapi-typescript` + `openapi-fetch`, plus a `gen:api` script) using `src/env/client.ts`'s `NEXT_PUBLIC_API_URL`, which is already wired for this; delete `lib/api/types.ts` and `lib/api/mocks.ts` (marked TEMPORARY since step 9) and repoint `lib/api/client.ts`'s fetch functions at it; then build the health page (`GET /health` through the generated client) as the first proof the whole chain renders. `lib/travelers.ts`'s aggregation and `lib/expenses.ts`'s balance-simplification are written to mirror the eventual server logic (see step 14) so they can be deleted outright once the API computes them instead, rather than needing a rewrite.
-5. Decide where rule families F (Place context) and H (Group) land in the build order, since they aren't explicitly placed in PRODUCT.md's "Ordre de construction prévu".
-6. Once the schema is stable, stand up manual CRUD (including for Documents/Expenses, still read-only against mocks — Cadencers got their profile CRUD in step 19 and a friend-request flow in step 20, but the underlying `Person`/`profiles` record itself, plus Documents and Expenses, are still add-only-via-mocks) so the rules engine (Phase 2) has real data to evaluate against, then implement Family A and B rules in `cadence-api/src/domain/engine/rules/`; that's also when `cadence-web`'s screens switch from `lib/api/mocks.ts` to real data, and the engine's own `Violation[]` output replaces the hand-authored mock violations.
-7. Housekeeping: decide on a secrets-management strategy beyond `.env.example` (e.g. for shared/family use, not just solo dev); revisit the `typescript` pin (currently 6.0.3) once `typescript-eslint` supports TS 7; revisit `cadence-web`'s ESLint 9.39.5 pin once `eslint-config-next`/`eslint-plugin-react` support ESLint 10 (see step 7).
-8. Wire each repo's own task graph (lint/typecheck/test/build/db:generate) into its own CI pipeline (`.github/workflows`) once each has a GitHub remote to run against.
-9. Revisit the Prisma 6.19.3 pin once the v7 migration path (`prisma.config.ts`, mandatory driver adapters) is worth the churn (see step 5's version call and the Drizzle ORM rejected-approach entry).
+1. ~~Continue B2 with an SNCF-only offline parser/normalizer...~~ — done in step 32.
+2. Give documents their own Nest module/API session: ciphertext-only Zod DTOs, client-side AES-GCM/PBKDF2, private Supabase Storage, short-TTL signed URLs, and the already-separate document RLS permission. Do not fold this into ordinary trip CRUD.
+3. Give expenses their own Nest module/API session: normalized payer/shares, exact decimal DTOs, frozen FX/base amounts at write time, and balance services. Booking `price`/`currency` stay absent rather than bypassing that model.
+4. Before adding invitation response controllers, create a narrow accept/decline repository command and service use case. Ordinary participant UPDATE is owner-only because invitees must never promote their role or grant document access.
+5. ~~Design the privileged idempotent `PlaceImportService`, import both sources, cut `LocationService` over to the database...~~ — done in steps 33–38 (the repository is `ILocationRepository`, not `IPlaceRepository`). Cross-provider matching stays deferred; only the `AIRPORTS_BY_IATA` removal remains — item 36.
+6. Use `prisma/seed.ts`'s hostile Tokyo trip as the first database-backed rules fixture: implement Family A (Completeness) and B (Temporality), then D/E as health/dietary APIs land; computed `Violation[]` replaces hand-authored mock violations.
+7. Decide where rule families F (Place context) and H (Group) land, then add OpenRouteService population/expiry for `route_legs` before walking-distance rules depend on it.
+8. Housekeeping: decide on secrets management/rotation beyond `.env.example`, including `RLS_CLIENT_PASSWORD`; add each repo's CI task graph once remotes exist; revisit the TypeScript/ESLint/Prisma pins when their blocked upgrade paths are worth the churn.
+9. Add the Supabase Auth admin account-deletion workflow before exposing profile deletion. Deleting only `public.profiles` through `rls_client` would orphan `auth.users`, so step 28 intentionally implements profile create/read/update only.
 10. Delete the now-empty root `.git` at `Cadence/` by hand (`rm -rf .git` from the `Cadence/` folder) — it has zero commits and no remote, but the environment's safety classifier blocks Claude from removing it (see step 7).
 11. Replace the Unsplash placeholder photos (step 15) with a real image strategy once one exists — licensing, storage, and per-trip upload are all undecided; `Trip.imageUrl` and `next.config.ts`'s `remotePatterns` are the only two places that would need to change.
 12. If a dark-mode toggle is ever added, re-verify `app/globals.css`'s `.dark` block against the new coral/sand palette (step 15 only touched `:root` — `.dark` is currently unreachable dead code, left as the old neutral shadcn tokens) — same for the trip map's marker/legend colors, which are hardcoded hex and don't respond to the CSS theme at all, and the top navbar/trip hero (step 16), which use `primary-700`/`primary-900` directly rather than a semantic token that `.dark` could remap.
 13. Once real trip data/forms exist, the top nav bar has no primary CTA anywhere to react to (step 16's "primary button vs. blocking badge" check had to render the button's own classes standalone, since no screen currently has one) — worth a real contrast spot-check once an actual "Add trip"/"Add booking" button exists in the coral bar's vicinity. Partially resolved by step 17's "New trip" button, but it lives on the page, not in the bar itself.
 14. Step 17's `RawIngestion`/`ExtractedBookingFields`/`ExtractionResult`/`ReviewQueueItem` types (`lib/api/types.ts`) are the front-end's guess at PRODUCT.md's real `raw_ingestions` table and the LLM's `generateObject` output shape — check them against the actual Zod extraction schema once Phase 6 designs it for real, same spirit as item 2's note about the mock `Trip`/`Booking` shapes.
-15. `lib/places.ts` and `lib/iata.ts` are both hardcoded lookups (a dozen-ish cities/airports) — replace with Google Places autocomplete (destinations) and a real IATA/GPS resolution service (bookings) once Phase 6 is underway; `submitBookingImport`'s round-robin through 4 canned scenarios is also dev-only scaffolding to make every confidence branch reachable in the browser, not a real extraction call.
+15. `cadence-web/lib/{places,iata}.ts` and `cadence-api/src/constants/location.constants.ts` are finite lookups; the API is now authoritative and refuses unknown codes/coordinates, but item 5 still needs a real IATA/GPS resolver. The web import's round-robin through 4 canned scenarios also remains dev-only extraction scaffolding.
 16. Step 18's `/trips` search bar is a deliberate placeholder — `trip-search-bar.tsx`'s `searchDestinations()` only logs and shows a "coming soon" note; wiring it to the real destination-search/comparator feature (explicitly out of scope this step) is a one-function change there, per the brief.
 17. Step 18's `components/ui/card.tsx` padding gotcha (`py-` only, no `px-`) is now documented in the image-bug fix above — worth a quick grep (`-mx-(--card-spacing)`, none found post-fix) if any future full-bleed-inside-a-Card pattern shows the same "narrower than the card" symptom.
 18. Documents/Expenses forms & mutations are the one remaining gap in the Cadencers/Documents/Expenses domain (step 19 only covered Cadencers' profile CRUD, per its explicit scope) — same RHF+Zod/mutation-layer pattern as `CadencerProfileDialog` would apply directly.
-19. `lib/travelers.ts`'s `aggregateGroupConstraints` and the `createTravelerProfile`/`updateTravelerProfile` mocks (step 19) all assume a profile is looked up/replaced by `travelerId` alone (no separate profile id) — confirm this holds when `traveler_profiles` gets a real schema (item 2), since a real table will likely want its own primary key even with a unique constraint on `travelerId`. Same open question now applies to `Person.id` vs. `profiles`' real primary key (step 20).
+19. ~~Resolve account vs. traveler identity before real APIs.~~ — enforced in step 26: verified JWT `sub` is `profiles.id`/`request.auth.accountId`; `private.current_traveler_profile_id()` resolves the optional, distinct `traveler_profiles.id`; the hosted test proves both IDs stay separate. When the real client replaces mocks, its `travelerId` must still map to the latter.
 20. `components/trips/trip-mini-calendar.tsx` (step 19) renders every full week the trip's date range touches with no month-to-month navigation — fine for trips up to a few weeks, but an unusually long trip would produce a tall, unpaginated grid; revisit if a trip that long ever shows up in practice.
 21. ~~TICKET HOLDER (deferred this step...)~~ — done in step 22: generic `Ticket` (holder: `Person | null`, embedded not just an id), grouped-by-holder booking detail sheet, and ticket-triggered trip invitations (one-step for a Cadencer, two-step for a non-friend) via the new `TripInvitation` model, distinct from `ConnectionRequest`.
 22. `lib/api/mocks.ts`'s `mockConnectionRequests` seed IDs are now descriptive (`conn_yuki_leo`, not `conn_N`) specifically to avoid colliding with `nextMockId("conn")` — see step 20's bug note. If any future mock array adds hand-seeded rows for a resource that also gets created via `nextMockId`, use the same descriptive-id convention, not a numbered one.
@@ -614,11 +878,17 @@ Cadence/
 28. Real file upload for tickets (and for booking-import's PDF/screenshot modes, item 15) is still entirely mocked — only a filename is ever kept; a real implementation needs Supabase Storage + signed URLs, similar in shape to the Document vault plan (Phase 4).
 29. Documents/Expenses forms & mutations remain the one gap in their domain (item 18, unchanged by this step) — Tickets' upload dialog (`ticket-upload-dialog.tsx`) is a reasonably close pattern to start from if that session wants a mock-upload precedent.
 30. `TrainDetails`/`LodgingDetails`/`ActivityDetails`/`RestaurantDetails`/`TransportDetails` (step 23) are still `{ type: "…" }` placeholders — give each its real shape, one session at a time, now that the union and its plumbing (schema refine, form, detail view) already exist; each addition should be additive, per this step's whole point.
-31. `FlightTravelerDetails.traveler: Person | null` (step 23) embeds a full Person, matching `Ticket.holder`'s convention — but check this against the real `bookings` JSONB design (item 2): a raw DB column more likely wants just a traveler id, so an embedded Person's name can't go stale after a profile edit without a migration touching every historical booking's JSONB blob.
-32. `lib/iata.ts`'s expanded per-airport table (step 23) and `lookupAirlineName` are still hardcoded (a dozen-ish airports/airlines) — same TODO as item 15, real geocoding/IATA resolution replaces both once Phase 6 is underway.
+31. ~~Resolve embedded flight travelers before persisting real JSONB.~~ — done in step 28: the API accepts/persists `travelerId: UUID | null` per leg, validates through its own discriminated union, and synchronizes non-null IDs into `booking_travelers`; the web's embedded `Person | null` is now a documented client/server divergence, not the database contract.
+32. `cadence-web/lib/iata.ts`'s airport/airline lookup and `cadence-api`'s finite airport directory are still hardcoded; item 5 replaces both with authoritative resolution while preserving the server's current no-UTC-fallback behavior.
 33. `NewBookingDialog`/`BookingFormFields` (step 23) don't yet have an equivalent Playwright-style regression for the OTHER five `BookingDetails` placeholders — not needed until item 30 gives them real fields, but worth remembering `<BookingFormFields/>` is the one place both entry points would need updating.
 34. Step 24's page-shell container (`max-w-7xl`) is a single global cap — any future screen with its own reason to run wider (a dense data table, a full-width chart) will need its own deliberate breakout, the same `left-1/2 w-screen -translate-x-1/2` pattern `trip-hero.tsx` now uses, not a change to the shared container itself.
 35. Step 24's mini-calendar fix (`trip-mini-calendar.tsx`) caps at `max-w-sm` (384px) regardless of how much room the now-wider desktop page column actually has — a deliberate choice to keep the calendar compact rather than let it grow with the page; revisit if a wider trip-detail layout (e.g. a two-column view) ever wants it to fill more of that space.
+36. **Session 4B — retire `AIRPORTS_BY_IATA`** (not done as of 2026-12-05: no commit after step 38). Prove PostgreSQL covers every legitimate usage, delete the constant/helpers/imports, keep explicit not-found/422 and invalid-zone errors, keep coordinate resolution and contracts; no new import, no schema/RLS/CSV/runner/web change. Ready prompt: handoff 2026-11-26, §12.
+37. After 4B: open a second PR `feature/location-service` → `dev` (the 2026-10-11 merge stops at step 36; steps 37–38 and 4B are not in `dev`). Start the next domain on a new branch.
+38. Verify the 31 ambiguous-zone airports one by one against an authoritative source; add only verified overrides (with justification and date), then re-import in a controlled run.
+39. Next backend domain: traveler constraint APIs (B4) — audit the existing `TravelerProfile` CRUD, then `TravelerHealth`, dietary, medications, family links with two-account RLS tests. Then structural rules A/B (B5) behind `GET /trips/:id/violations`, using the hostile Tokyo seed. LLM ingestion stays last.
+40. Supabase has been deactivated twice (`ENOTFOUND tenant/user ... not found` is a pre-auth error): check the project state and run a read-only probe before any live test or privileged write.
+41. Keep `CADENCE.md` safe: it lives outside both git repos, which is how the step 32–38 copy was lost. Keep a dated backup or version it somewhere.
 
 ---
 
@@ -630,3 +900,5 @@ Never delete or summarise a past step.
 Never create another progress file.
 Never modify docs/PRODUCT.md.
 All code, comments, commit messages and documentation are in English.
+
+
